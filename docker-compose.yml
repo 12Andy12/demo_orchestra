@@ -1,0 +1,38 @@
+# Оркестратор. Сначала compose API: он создаёт сети broker и orchestra.
+# Порт 8090 только на localhost этой машины: снаружи ноду открывает WireGuard, не этот сервис.
+#
+#   docker compose up -d --build
+
+services:
+  orchestra:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+    ports:
+      - "127.0.0.1:8090:8090"
+    networks:
+      - broker
+      - orchestra
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+networks:
+  broker:
+    name: broker
+    external: true
+  # Создаёт compose API. Оркестратор запускают после него.
+  orchestra:
+    name: orchestra
+    external: true
