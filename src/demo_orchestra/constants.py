@@ -1,4 +1,4 @@
-# Очередь индексации документов. Слушатель есть, API сайта сюда пока ничего не публикует.
+# Очередь уже извлечённого текста. PDF сайт кладёт на /v1/documents, не сюда.
 INDEX_QUEUE = "orchestra.index"
 INDEX_DLQ = f"{INDEX_QUEUE}.dlq"
 INDEX_DLX = "orchestra.index.dlx"

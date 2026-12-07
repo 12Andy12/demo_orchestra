@@ -1,10 +1,22 @@
+"""HTTP ходов диалога, загрузка PDF и слушатель очереди текста.
+
+Сайт ходит в /v1/turns, /v1/threads и /v1/documents. Очередь orchestra.index
+по-прежнему принимает уже извлечённый текст, но API сайта туда ничего не публикует:
+pdf приходит сюда напрямую.
+"""
+
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from faststream.rabbit import Channel, ExchangeType, QueueType, RabbitBroker, RabbitExchange, RabbitQueue
 from faststream.middlewares import AckPolicy
 
@@ -18,59 +30,80 @@ from demo_orchestra.constants import (
     SERVICE_TOKEN_HEADER,
     USER_ID_HEADER,
 )
-from demo_orchestra.llm import HttpLlm
+from demo_orchestra.documents import PdfTextError, chunk_text, pdf_text
+from demo_orchestra.embeddings import EmbedError, RemoteE5Embeddings
+from demo_orchestra.graph import ModelsFor, build_graph, read_thread, stream_turn
 from demo_orchestra.log_manager import logger
-from demo_orchestra.orchestrator import Citation, Delta, Failed, Finished, Orchestrator, ToolUsed
-from demo_orchestra.rag import Knowledge, chunk_text
-from demo_orchestra.schemas import IndexMessage, ThreadView, TurnRequest
-from demo_orchestra.store import MemoryStore
-from demo_orchestra.tools import ToolRegistry, default_tools
+from demo_orchestra.schemas import DocumentResponse, IndexMessage, ThreadView, TurnRequest
+from demo_orchestra.vectors import (
+    ChunkStore,
+    MemoryChunkStore,
+    MemoryThreads,
+    PostgresChunkStore,
+    PostgresThreads,
+    ThreadDirectory,
+)
+
+PDF_LIMIT = 15 * 1024 * 1024
 
 
 def create_app(
     settings: Settings,
-    llm: HttpLlm | None = None,
-    store: MemoryStore | None = None,
-    knowledge: Knowledge | None = None,
-    tools: ToolRegistry | None = None,
+    *,
+    models_for: ModelsFor | None = None,
+    store: ChunkStore | None = None,
+    threads: ThreadDirectory | None = None,
+    checkpointer: MemorySaver | None = None,
     connect_broker: bool = True,
 ) -> FastAPI:
-    """HTTP ходов диалога и слушатель очереди документов.
-
-    Сайт ходит только в /v1/turns и /v1/threads. Очередь orchestra.index
-    объявляется и слушается, но API сайта в неё ничего не публикует.
-    """
-    memory = store or MemoryStore()
-    notes = knowledge or Knowledge()
-    registry = tools or default_tools()
-    model = llm or HttpLlm(settings.backend_urls(), settings.LLM_API_KEY.get_secret_value(), settings.LLM_MODEL)
-    orchestra = Orchestrator(memory, notes, registry, model)
     broker = RabbitBroker(
         settings.RABBITMQ_URL,
         default_channel=Channel(prefetch_count=1),
         logger=logging.getLogger("demo_orchestra"),
     )
-    _subscribe(broker, notes)
+    injected = store is not None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if not connect_broker:
-            app.state.rabbit_ok = True
-            yield
+        if not injected:
+            if not settings.DATABASE_URL:
+                raise RuntimeError("Задайте DATABASE_URL")
+            async with AsyncPostgresSaver.from_conn_string(settings.DATABASE_URL) as saver:
+                await saver.setup()
+                embeddings = RemoteE5Embeddings(
+                    settings.EMBED_URL,
+                    settings.embed_api_key(),
+                    settings.EMBED_MODEL,
+                )
+                pg_store = PostgresChunkStore(settings.DATABASE_URL, embeddings)
+                pg_threads = PostgresThreads(settings.DATABASE_URL)
+                pg_store.setup()
+                pg_threads.setup()
+                app.state.store = pg_store
+                app.state.threads = pg_threads
+                app.state.graph = build_graph(models_for or _models_for(settings), pg_store, saver)
+                async with _broker_session(broker, app, connect_broker):
+                    yield
             return
-        await broker.start()
-        app.state.rabbit_ok = True
-        yield
-        app.state.rabbit_ok = False
-        await broker.close()
+        async with _broker_session(broker, app, connect_broker):
+            yield
 
     app = FastAPI(title="orchestra", lifespan=lifespan)
-    app.state.store = memory
-    app.state.knowledge = notes
-    app.state.orchestra = orchestra
-    app.state.broker = broker
     app.state.settings = settings
+    app.state.store = store if store is not None else MemoryChunkStore(
+        RemoteE5Embeddings(settings.EMBED_URL, settings.embed_api_key(), settings.EMBED_MODEL)
+    )
+    app.state.threads = threads if threads is not None else MemoryThreads()
+    app.state.graph = None
     app.state.rabbit_ok = False
+    app.state.broker = broker
+    if injected:
+        app.state.graph = build_graph(
+            models_for or _models_for(settings),
+            app.state.store,
+            checkpointer or MemorySaver(),
+        )
+    _subscribe(broker, app)
 
     def user_id(
         service_token: str = Header(alias=SERVICE_TOKEN_HEADER),
@@ -94,29 +127,97 @@ def create_app(
 
     @app.post("/v1/turns")
     async def turn(body: TurnRequest, current: str = Depends(user_id)) -> StreamingResponse:
-        stream = orchestra.turn(current, body.thread_id, body.text.strip())
+        graph = app.state.graph
+        if graph is None:
+            raise HTTPException(status_code=503, detail="оркестратор ещё стартует")
 
         async def frames() -> AsyncIterator[str]:
-            async for event in stream:
+            async for event in stream_turn(graph, app.state.threads, current, body.thread_id, body.text.strip()):
                 yield _frame(event)
 
         return StreamingResponse(frames(), media_type="text/event-stream")
 
     @app.get("/v1/threads/{thread_id}", response_model=ThreadView)
     async def thread(thread_id: str, current: str = Depends(user_id)) -> ThreadView:
+        graph = app.state.graph
+        if graph is None:
+            raise HTTPException(status_code=503, detail="оркестратор ещё стартует")
         try:
-            return memory.view(current, thread_id)
+            messages = await read_thread(graph, app.state.threads, current, thread_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="диалог не найден") from None
+        return ThreadView.model_validate({"id": thread_id, "messages": messages})
+
+    @app.post("/v1/documents", response_model=DocumentResponse)
+    async def upload(file: UploadFile, current: str = Depends(user_id)) -> DocumentResponse:
+        """Кладёт pdf на диск, режет текст и считает векторы через FastEmbed на ноде."""
+        filename = Path(file.filename or "document.pdf").name
+        if not filename.lower().endswith(".pdf"):
+            raise HTTPException(status_code=415, detail="нужен pdf")
+        data = await file.read(PDF_LIMIT + 1)
+        if len(data) > PDF_LIMIT:
+            raise HTTPException(status_code=413, detail="pdf больше 15 МБ")
+        if not data.startswith(b"%PDF"):
+            raise HTTPException(status_code=415, detail="файл не похож на pdf")
+        try:
+            text = pdf_text(data)
+        except PdfTextError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        document_id = _new_id()
+        path = _pdf_path(settings, current, document_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        try:
+            saved = app.state.store.add(current, document_id, filename, chunk_text(text))
+        except EmbedError as exc:
+            path.unlink(missing_ok=True)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        for old_id in saved.replaced:
+            _pdf_path(settings, current, old_id).unlink(missing_ok=True)
+        return DocumentResponse(document_id=document_id, filename=filename, chunks=saved.chunks)
 
     return app
 
 
-def _subscribe(broker: RabbitBroker, knowledge: Knowledge) -> None:
-    """Подписывается на индексацию документов.
+def _models_for(settings: Settings) -> ModelsFor:
+    api_key = settings.LLM_API_KEY.get_secret_value()
 
-    Пока не используется сайтом: бэкенд публикует в RabbitMQ только письма.
-    Сообщение в orchestra.index кладёт тест, не API.
+    def models_for(thread_id: str) -> list[ChatOpenAI]:
+        from demo_orchestra.llm_backends import pick_backends
+
+        return [
+            ChatOpenAI(
+                model=settings.LLM_MODEL,
+                base_url=url,
+                api_key=api_key,
+                temperature=0.6,
+                max_retries=0,
+                timeout=120,
+            )
+            for url in pick_backends(settings.backend_urls(), thread_id)
+        ]
+
+    return models_for
+
+
+@asynccontextmanager
+async def _broker_session(broker: RabbitBroker, app: FastAPI, connect: bool) -> AsyncIterator[None]:
+    if connect:
+        await broker.start()
+    app.state.rabbit_ok = True
+    try:
+        yield
+    finally:
+        app.state.rabbit_ok = False
+        if connect:
+            await broker.close()
+
+
+def _subscribe(broker: RabbitBroker, app: FastAPI) -> None:
+    """Подписывается на индексацию уже извлечённого текста.
+
+    Сайт сюда ничего не шлёт: pdf принимается на /v1/documents.
+    Сообщение в очередь по-прежнему может положить тест.
     """
     work = RabbitQueue(
         INDEX_QUEUE,
@@ -133,9 +234,14 @@ def _subscribe(broker: RabbitBroker, knowledge: Knowledge) -> None:
 
     @broker.subscriber(work, ack_policy=AckPolicy.REJECT_ON_ERROR)
     async def index_document(message: IndexMessage) -> None:
-        """Режет текст и кладёт фрагменты в память. Вызова с сайта нет."""
-        saved = knowledge.add(message.user_id, message.document_id, chunk_text(message.text))
-        logger.info("Документ %s пользователя %s разрезан на %s фрагментов", message.document_id, message.user_id, saved)
+        """Режет текст и считает векторы. Вызова с сайта нет."""
+        saved = app.state.store.add(message.user_id, message.document_id, message.document_id, chunk_text(message.text))
+        logger.info(
+            "Документ %s пользователя %s разрезан на %s фрагментов",
+            message.document_id,
+            message.user_id,
+            saved.chunks,
+        )
 
     @broker.subscriber(dead_letters, dead, ack_policy=AckPolicy.ACK)
     async def drop_index(message: dict[str, object]) -> None:
@@ -143,25 +249,17 @@ def _subscribe(broker: RabbitBroker, knowledge: Knowledge) -> None:
         logger.error("Документ снят с очереди: %s", message.get("document_id"))
 
 
-def _frame(event: object) -> str:
+def _pdf_path(settings: Settings, user_id: str, document_id: str) -> Path:
+    return Path(settings.DATA_DIR) / user_id / f"{document_id}.pdf"
+
+
+def _new_id() -> str:
+    return str(uuid.uuid4())
+
+
+def _frame(event: dict[str, object]) -> str:
     """Один кадр SSE: citation, delta, tool, done или error."""
-    if isinstance(event, Delta):
-        payload = {"text": event.text}
-        name = "delta"
-    elif isinstance(event, Citation):
-        payload = {"document_id": event.document_id, "text": event.text}
-        name = "citation"
-    elif isinstance(event, ToolUsed):
-        payload = {"name": event.name, "arguments": event.arguments}
-        name = "tool"
-    elif isinstance(event, Finished):
-        payload = {"thread_id": event.thread_id}
-        name = "done"
-    elif isinstance(event, Failed):
-        payload = {"detail": event.detail}
-        name = "error"
-    else:
-        payload = {"detail": "неизвестное событие"}
-        name = "error"
+    name = str(event.get("event") or "error")
+    payload = {key: value for key, value in event.items() if key != "event"}
     body = json.dumps(payload, ensure_ascii=False)
     return f"event: {name}\ndata: {body}\n\n"

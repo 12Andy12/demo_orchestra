@@ -10,6 +10,11 @@ services:
     env_file: .env
     environment:
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      DATA_DIR: /data/pdfs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - orchestra_pdfs:/data/pdfs
     ports:
       - "127.0.0.1:8090:8090"
     networks:
@@ -36,3 +41,6 @@ networks:
   orchestra:
     name: orchestra
     external: true
+
+volumes:
+  orchestra_pdfs:

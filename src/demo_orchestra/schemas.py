@@ -6,8 +6,14 @@ class TurnRequest(BaseModel):
     text: str = Field(min_length=1, max_length=8000)
 
 
+class DocumentResponse(BaseModel):
+    document_id: str
+    filename: str
+    chunks: int
+
+
 class IndexMessage(BaseModel):
-    """Тело очереди orchestra.index. С сайта пока не отправляется, пишет только тест."""
+    """Тело очереди orchestra.index. Сайт шлёт pdf на /v1/documents, не сюда."""
 
     user_id: str = Field(min_length=1)
     document_id: str = Field(min_length=1)

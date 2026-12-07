@@ -1,14 +1,21 @@
 [project]
 name = "demo-orchestra"
 version = "0.1.0"
-description = "Оркестратор чата: системный промпт, vLLM, заготовки RAG и MCP"
+description = "Оркестратор чата: LangGraph, vLLM и PDF через FastEmbed"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.115.0",
     "faststream[rabbit]>=0.7.9",
     "httpx>=0.28.0",
+    "langchain>=1.5.2",
+    "langchain-openai>=1.8.7",
+    "langgraph>=1.2.25",
+    "langgraph-checkpoint-postgres>=3.2.1",
+    "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.3",
+    "pypdf>=7.3.0",
+    "python-multipart>=0.0.34",
     "uvicorn>=0.34.0",
 ]
 

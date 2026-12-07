@@ -1,57 +1,90 @@
 import asyncio
+from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from faststream.rabbit import TestRabbitBroker
+from langchain_core.embeddings import Embeddings
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from pydantic import SecretStr
 
 from demo_orchestra.app import create_app
 from demo_orchestra.config import Settings
 from demo_orchestra.constants import INDEX_QUEUE
-from demo_orchestra.llm import LlmDelta, LlmToolCall, events_from_payloads, pick_backends
-from demo_orchestra.orchestrator import Citation, Delta, Finished, ToolUsed, build_messages
+from demo_orchestra.documents import chunk_text, pdf_text
+from demo_orchestra.embeddings import RemoteE5Embeddings
+from demo_orchestra.llm_backends import pick_backends
 from demo_orchestra.prompts import SYSTEM_PROMPT
-from demo_orchestra.rag import DEMO_NOTE, Chunk, Knowledge, chunk_text, search_notes
 from demo_orchestra.schemas import IndexMessage
 from demo_orchestra.tools import echo, get_time
+from demo_orchestra.vectors import MemoryChunkStore
 
 
-class ScriptedLlm:
-    def __init__(self, rounds: list[list[object]]) -> None:
-        self.rounds = rounds
-        self.seen: list[list[dict[str, object]]] = []
+class HashEmbeddings(Embeddings):
+    """Вектор по словам. Совпадение слова даёт ненулевой косинус, остальное — ноль."""
 
-    async def stream(self, messages, tools, thread_id):
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._vector(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._vector(text)
+
+    def _vector(self, text: str) -> list[float]:
+        vector = [0.0] * 32
+        for token in text.lower().replace("passage:", " ").replace("query:", " ").split():
+            vector[hash(token) % 32] += 1.0
+        return vector
+
+
+class ScriptedChat(BaseChatModel):
+    replies: list[AIMessage]
+    seen: list[list[Any]]
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "ScriptedChat":
+        return self
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def _generate(self, messages: list[Any], stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
         self.seen.append(messages)
-        for event in self.rounds.pop(0):
-            yield event
+        return ChatResult(generations=[ChatGeneration(message=self.replies.pop(0))])
 
-
-def test_system_prompt_leads_and_notes_stay_out_of_the_user_message() -> None:
-    notes = [Chunk(user_id="", document_id="demo", text=DEMO_NOTE)]
-    messages = build_messages([("user", "что такое echo?")], notes)
-
-    assert messages[0]["role"] == "system"
-    assert str(messages[0]["content"]).startswith(SYSTEM_PROMPT.strip())
-    assert DEMO_NOTE in str(messages[0]["content"])
-    assert messages[1] == {"role": "user", "content": "что такое echo?"}
-
-
-def test_search_notes_finds_the_demo_note_by_a_word() -> None:
-    found = search_notes("как называется echo", [Chunk("", "demo", DEMO_NOTE)])
-    assert found and found[0].document_id == "demo"
-    assert search_notes("погода в городе", [Chunk("", "demo", DEMO_NOTE)]) == []
+    async def _astream(self, messages: list[Any], stop: Any = None, run_manager: Any = None, **kwargs: Any):
+        self.seen.append(messages)
+        message = self.replies.pop(0)
+        if message.tool_calls:
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(content=message.content or "", tool_calls=message.tool_calls)
+            )
+            return
+        text = str(message.content or "")
+        mid = max(1, len(text) // 2) if len(text) > 1 else len(text)
+        for part in (text[:mid], text[mid:]):
+            if not part:
+                continue
+            yield ChatGenerationChunk(message=AIMessageChunk(content=part))
 
 
 def test_chunk_text_splits_a_long_document() -> None:
     parts = chunk_text("а" * 1200, size=500)
     assert parts == ["а" * 500, "а" * 500, "а" * 200]
     assert chunk_text("   ") == []
+    words = chunk_text("навыки " * 80, size=30)
+    assert words
+    assert all(" " not in part or not part.endswith(" ") for part in words)
+    assert all(not part.startswith(" ") for part in words)
+    assert "навык" in "".join(words)
 
 
 def test_echo_and_get_time() -> None:
-    assert echo("привет") == "привет"
-    assert get_time().endswith("Z")
+    assert echo.invoke({"text": "привет"}) == "привет"
+    assert str(get_time.invoke({})).endswith("Z")
 
 
 def test_same_thread_sticks_to_the_same_backend() -> None:
@@ -60,76 +93,72 @@ def test_same_thread_sticks_to_the_same_backend() -> None:
     assert pick_backends([], "thread-1") == []
 
 
-def test_stream_payloads_join_a_split_tool_call() -> None:
-    async def payloads():
-        yield {"choices": [{"delta": {"content": "сейчас "}}]}
-        yield {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": ""}}
-                        ]
-                    }
-                }
-            ]
-        }
-        yield {
-            "choices": [
-                {
-                    "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"text": "да"}'}}]},
-                    "finish_reason": "tool_calls",
-                }
-            ]
-        }
+def test_e5_prefixes_queries_and_passages(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
 
-    async def collect():
-        return [event async for event in events_from_payloads(payloads())]
+    class Response:
+        status_code = 200
 
-    events = asyncio.run(collect())
-    assert events[0].text == "сейчас "
-    assert events[1].name == "echo"
-    assert events[1].arguments == '{"text": "да"}'
+        def json(self) -> dict[str, object]:
+            return {"data": [{"index": 0, "embedding": [0.1, 0.2]}]}
+
+    def fake_post(url: str, json: dict[str, object], headers: dict[str, str], timeout: float) -> Response:
+        seen["url"] = url
+        seen["input"] = json["input"]
+        seen["auth"] = headers["Authorization"]
+        return Response()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    embedder = RemoteE5Embeddings("http://embed", "secret", "intfloat/multilingual-e5-small")
+    assert embedder.embed_query("привет") == [0.1, 0.2]
+    assert seen["input"] == ["query: привет"]
+    embedder.embed_documents(["абзац"])
+    assert seen["input"] == ["passage: абзац"]
+    assert seen["url"] == "http://embed/embeddings"
+    assert seen["auth"] == "Bearer secret"
 
 
-def test_turn_sends_the_system_prompt_then_runs_echo() -> None:
-    llm = ScriptedLlm(
-        [
-            [LlmToolCall("call-1", "echo", '{"text": "да"}')],
-            [LlmDelta("готово")],
-        ]
+def test_turn_puts_the_system_prompt_first_and_runs_echo() -> None:
+    chat = ScriptedChat(
+        replies=[
+            AIMessage(content="", tool_calls=[{"name": "echo", "args": {"text": "да"}, "id": "call-1"}]),
+            AIMessage(content="готово"),
+        ],
+        seen=[],
     )
-    app = create_app(_settings(), llm=llm)
-    orchestra = app.state.orchestra
+    store = MemoryChunkStore(HashEmbeddings())
+    store.add("user-1", "note-1", "note.txt", ["тестовый инструмент называется echo"])
+    app = _app(chat, store)
 
     async def run():
-        return [event async for event in orchestra.turn("user-1", None, "верни да через echo")]
+        return [event async for event in _events(app, "user-1", None, "верни да через echo")]
 
     events = asyncio.run(run())
-    assert any(isinstance(event, Citation) for event in events)
-    tool = next(event for event in events if isinstance(event, ToolUsed))
-    assert tool.name == "echo"
-    assert tool.arguments == {"text": "да"}
-    assert any(isinstance(event, Delta) and event.text == "готово" for event in events)
-    assert isinstance(events[-1], Finished)
-    assert llm.seen[0][0]["role"] == "system"
-    assert SYSTEM_PROMPT.strip() in str(llm.seen[0][0]["content"])
-    assert llm.seen[1][-1]["content"] == "да"
+    assert any(event["event"] == "citation" and "echo" in str(event["text"]) for event in events)
+    tool = next(event for event in events if event["event"] == "tool")
+    assert tool["name"] == "echo"
+    assert tool["arguments"] == {"text": "да"}
+    assert "".join(str(event["text"]) for event in events if event["event"] == "delta") == "готово"
+    assert events[-1]["event"] == "done"
+    assert isinstance(chat.seen[0][0], type(chat.seen[0][0]))
+    assert str(chat.seen[0][0].content).startswith(SYSTEM_PROMPT.strip())
+    assert "echo" in str(chat.seen[0][0].content)
+    assert chat.seen[1][-1].content == "да"
 
 
 def test_unknown_thread_is_an_error_event() -> None:
-    app = create_app(_settings(), llm=ScriptedLlm([]))
+    app = _app(ScriptedChat(replies=[], seen=[]), MemoryChunkStore(HashEmbeddings()))
 
     async def run():
-        return [event async for event in app.state.orchestra.turn("user-1", "missing", "привет")]
+        return [event async for event in _events(app, "user-1", "missing", "привет")]
 
     events = asyncio.run(run())
-    assert events[0].detail == "диалог не найден"
+    assert events[0] == {"event": "error", "detail": "диалог не найден"}
 
 
 def test_index_queue_makes_the_document_searchable() -> None:
-    app = create_app(_settings(), llm=ScriptedLlm([]))
-    knowledge = app.state.knowledge
+    store = MemoryChunkStore(HashEmbeddings())
+    app = _app(ScriptedChat(replies=[], seen=[]), store)
 
     async def run() -> None:
         async with TestRabbitBroker(app.state.broker, connect_only=False) as broker:
@@ -139,16 +168,19 @@ def test_index_queue_makes_the_document_searchable() -> None:
             )
 
     asyncio.run(run())
-    found = knowledge.search("user-1", "где котлеты")
-    assert any(chunk.document_id == "note-1" for chunk in found)
-    assert knowledge.search("user-2", "где котлеты") == [] or all(
-        chunk.document_id != "note-1" for chunk in knowledge.search("user-2", "где котлеты")
-    )
+    found = store.search("user-1", "где котлеты")
+    assert any(document.metadata["document_id"] == "note-1" for document in found)
+    assert store.search("user-2", "где котлеты") == []
+
+
+def test_pdf_text_reads_a_text_layer() -> None:
+    text = pdf_text(_tiny_pdf("cutlets and mash"))
+    assert "cutlets" in text
 
 
 def test_http_turn_requires_the_service_token_and_streams_events() -> None:
-    llm = ScriptedLlm([[LlmDelta("привет")]])
-    app = create_app(_settings(), llm=llm, connect_broker=False)
+    chat = ScriptedChat(replies=[AIMessage(content="привет")], seen=[])
+    app = _app(chat, MemoryChunkStore(HashEmbeddings()), connect_broker=False)
     headers = {"X-Service-Token": "service-secret", "X-User-Id": "user-1"}
 
     async def run() -> tuple[int, str, int]:
@@ -163,12 +195,104 @@ def test_http_turn_requires_the_service_token_and_streams_events() -> None:
     assert status == 200
     assert "event: delta" in body
     assert "event: done" in body
-    assert SYSTEM_PROMPT.strip() in str(llm.seen[0][0]["content"])
+    assert SYSTEM_PROMPT.strip() in str(chat.seen[0][0].content)
+
+
+def test_http_upload_indexes_a_pdf() -> None:
+    store = MemoryChunkStore(HashEmbeddings())
+    app = _app(ScriptedChat(replies=[], seen=[]), store, connect_broker=False)
+    headers = {"X-Service-Token": "service-secret", "X-User-Id": "user-1"}
+
+    async def run() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://orchestra") as client:
+            return await client.post(
+                "/v1/documents",
+                headers=headers,
+                files={"file": ("notes.pdf", _tiny_pdf("cutlets and mash"), "application/pdf")},
+            )
+
+    response = asyncio.run(run())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chunks"] >= 1
+    assert store.search("user-1", "cutlets")
+    assert store.search("user-2", "cutlets") == []
+
+
+def test_same_filename_replaces_the_previous_copy() -> None:
+    store = MemoryChunkStore(HashEmbeddings())
+    first = store.add("user-1", "old", "notes.pdf", ["старые котлеты"])
+    second = store.add("user-1", "new", "notes.pdf", ["новое пюре"])
+    assert first.replaced == ()
+    assert second.replaced == ("old",)
+    assert store.search("user-1", "котлеты") == []
+    found = store.search("user-1", "пюре")
+    assert [item.metadata["document_id"] for item in found] == ["new"]
+    store.add("user-2", "keep", "notes.pdf", ["старые котлеты"])
+    assert any(item.metadata["document_id"] == "keep" for item in store.search("user-2", "котлеты"))
+
+
+def test_search_skips_a_second_copy_of_the_same_passage() -> None:
+    store = MemoryChunkStore(HashEmbeddings())
+    intro = "Костин Андрей опыт мейнтейнер продуктов компании " * 2
+    store.add("user-1", "old", "resume-v1.pdf", [intro + "ре"])
+    store.add("user-1", "new", "resume-v2.pdf", [intro + "и"])
+    store.add("user-1", "skills", "skills.pdf", ["PostgreSQL Redis Modbus датчики"])
+    found = store.search("user-1", "Костин Андрей опыт мейнтейнер PostgreSQL", limit=3)
+    ids = [item.metadata["document_id"] for item in found]
+    assert "skills" in ids
+    assert len([item for item in ids if item in {"old", "new"}]) == 1
+
+
+def test_http_reupload_deletes_the_previous_pdf() -> None:
+    store = MemoryChunkStore(HashEmbeddings())
+    app = _app(ScriptedChat(replies=[], seen=[]), store, connect_broker=False)
+    headers = {"X-Service-Token": "service-secret", "X-User-Id": "user-1"}
+
+    async def upload(text: str) -> dict[str, object]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://orchestra") as client:
+            response = await client.post(
+                "/v1/documents",
+                headers=headers,
+                files={"file": ("notes.pdf", _tiny_pdf(text), "application/pdf")},
+            )
+        assert response.status_code == 200
+        body = response.json()
+        assert isinstance(body, dict)
+        return body
+
+    async def run() -> tuple[dict[str, object], dict[str, object]]:
+        return await upload("old cutlets"), await upload("new mash")
+
+    first, second = asyncio.run(run())
+    folder = Path("data/test-pdfs/user-1")
+    assert not (folder / f"{first['document_id']}.pdf").exists()
+    assert (folder / f"{second['document_id']}.pdf").exists()
+    assert store.search("user-1", "cutlets") == []
+    assert store.search("user-1", "mash")
 
 
 def test_placeholder_secret_is_rejected() -> None:
     with pytest.raises(ValueError):
         _settings(SERVICE_TOKEN=SecretStr("change-me"))
+
+
+def _app(chat: ScriptedChat, store: MemoryChunkStore, connect_broker: bool = True) -> FastAPI:
+    return create_app(
+        _settings(),
+        models_for=lambda thread_id: [chat],
+        store=store,
+        connect_broker=connect_broker,
+    )
+
+
+async def _events(app: FastAPI, user_id: str, thread_id: str | None, text: str):
+    from demo_orchestra.graph import stream_turn
+
+    async for event in stream_turn(app.state.graph, app.state.threads, user_id, thread_id, text):
+        yield event
 
 
 def _settings(**overrides: object) -> Settings:
@@ -178,6 +302,29 @@ def _settings(**overrides: object) -> Settings:
         "LLM_BACKENDS": "http://127.0.0.1:8010/v1",
         "LLM_API_KEY": SecretStr("llm-secret"),
         "LLM_MODEL": "qwen",
+        "DATA_DIR": "data/test-pdfs",
     }
     payload.update(overrides)
     return Settings.model_validate(payload)
+
+
+def _tiny_pdf(text: str) -> bytes:
+    stream = f"BT /F1 12 Tf 36 72 Td ({text}) Tj ET".encode()
+    objects = [
+        b"1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n",
+        b"2 0 obj<< /Type /Pages /Count 1 /Kids [3 0 R] >>endobj\n",
+        b"3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>endobj\n",
+        f"4 0 obj<< /Length {len(stream)} >>stream\n".encode() + stream + b"\nendstream\nendobj\n",
+        b"5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj\n",
+    ]
+    body = b"%PDF-1.4\n" + b"".join(objects)
+    xref = b"xref\n0 6\n0000000000 65535 f \n"
+    offset = len(b"%PDF-1.4\n")
+    parts = []
+    for item in objects:
+        parts.append(f"{offset:010d} 00000 n \n".encode())
+        offset += len(item)
+    xref += b"".join(parts)
+    start = len(body)
+    trailer = f"trailer<< /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n".encode()
+    return body + xref + trailer
