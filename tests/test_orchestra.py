@@ -274,6 +274,58 @@ def test_http_reupload_deletes_the_previous_pdf() -> None:
     assert store.search("user-1", "mash")
 
 
+def test_http_lists_and_deletes_only_the_owners_file() -> None:
+    store = MemoryChunkStore(HashEmbeddings())
+    store.add("user-1", "doc-1", "notes.pdf", ["котлеты", "пюре"])
+    store.add("user-2", "doc-2", "secret.pdf", ["чужой текст"])
+    app = _app(ScriptedChat(replies=[], seen=[]), store, connect_broker=False)
+    headers = {"X-Service-Token": "service-secret", "X-User-Id": "user-1"}
+
+    async def run() -> tuple[int, list[dict[str, object]], int, int]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://orchestra") as client:
+            listed = await client.get("/v1/documents", headers=headers)
+            denied = await client.delete("/v1/documents/doc-2", headers=headers)
+            deleted = await client.delete("/v1/documents/doc-1", headers=headers)
+            again = await client.get("/v1/documents", headers=headers)
+        body = listed.json()
+        documents = body["documents"] if isinstance(body, dict) else []
+        return listed.status_code, documents, denied.status_code, deleted.status_code
+
+    status, documents, denied, deleted = asyncio.run(run())
+    assert status == 200
+    assert documents == [{"document_id": "doc-1", "filename": "notes.pdf", "chunks": 2}]
+    assert denied == 404
+    assert deleted == 204
+    assert store.list_documents("user-1") == []
+    assert store.list_documents("user-2")[0].document_id == "doc-2"
+
+
+def test_http_downloads_only_the_owners_pdf() -> None:
+    store = MemoryChunkStore(HashEmbeddings())
+    store.add("user-1", "doc-1", "заметки.pdf", ["котлеты"])
+    folder = Path("data/test-pdfs/user-1")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "doc-1.pdf").write_bytes(b"%PDF-1.4 notes")
+    app = _app(ScriptedChat(replies=[], seen=[]), store, connect_broker=False)
+    own = {"X-Service-Token": "service-secret", "X-User-Id": "user-1"}
+    other = {"X-Service-Token": "service-secret", "X-User-Id": "user-2"}
+
+    async def run() -> tuple[int, bytes, str, int]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://orchestra") as client:
+            denied = await client.get("/v1/documents/doc-1/file", headers=other)
+            loaded = await client.get("/v1/documents/doc-1/file", headers=own)
+        disposition = loaded.headers.get("content-disposition", "")
+        return denied.status_code, loaded.content, disposition, loaded.status_code
+
+    denied, body, disposition, status = asyncio.run(run())
+    assert denied == 404
+    assert status == 200
+    assert body.startswith(b"%PDF")
+    assert "filename" in disposition
+
+
 def test_placeholder_secret_is_rejected() -> None:
     with pytest.raises(ValueError):
         _settings(SERVICE_TOKEN=SecretStr("change-me"))

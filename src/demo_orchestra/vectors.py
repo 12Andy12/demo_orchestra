@@ -22,9 +22,27 @@ class AddedChunks(NamedTuple):
     replaced: tuple[str, ...]
 
 
+class ListedDocument(NamedTuple):
+    document_id: str
+    filename: str
+    chunks: int
+
+
 class ChunkStore(Protocol):
     def add(self, user_id: str, document_id: str, filename: str, parts: list[str]) -> AddedChunks:
         """Кладёт фрагменты. Повтор того же файла у этого пользователя затирает прежнюю копию."""
+        ...
+
+    def list_documents(self, user_id: str) -> list[ListedDocument]:
+        """Файлы пользователя: один пункт на документ, не на каждый фрагмент."""
+        ...
+
+    def delete(self, user_id: str, document_id: str) -> bool:
+        """Удаляет фрагменты документа. Чужой id не трогает и возвращает False."""
+        ...
+
+    def filename_of(self, user_id: str, document_id: str) -> str | None:
+        """Имя файла этого пользователя. Чужой документ выглядит как отсутствующий."""
         ...
 
     def search(self, user_id: str, query: str, limit: int = RETRIEVAL_LIMIT) -> list[Document]: ...
@@ -80,6 +98,33 @@ class MemoryChunkStore:
                 }
             )
         return AddedChunks(len(clean), replaced)
+
+    def list_documents(self, user_id: str) -> list[ListedDocument]:
+        counts: dict[tuple[str, str], int] = {}
+        for row in self._rows:
+            if row["user_id"] != user_id:
+                continue
+            key = (str(row["document_id"]), str(row["filename"]))
+            counts[key] = counts.get(key, 0) + 1
+        items = [ListedDocument(document_id, filename, chunks) for (document_id, filename), chunks in counts.items()]
+        items.sort(key=lambda item: (item.filename, item.document_id))
+        return items
+
+    def delete(self, user_id: str, document_id: str) -> bool:
+        kept = [
+            row
+            for row in self._rows
+            if not (row["user_id"] == user_id and row["document_id"] == document_id)
+        ]
+        removed = len(kept) != len(self._rows)
+        self._rows = kept
+        return removed
+
+    def filename_of(self, user_id: str, document_id: str) -> str | None:
+        for row in self._rows:
+            if row["user_id"] == user_id and row["document_id"] == document_id:
+                return str(row["filename"])
+        return None
 
     def search(self, user_id: str, query: str, limit: int = RETRIEVAL_LIMIT) -> list[Document]:
         if not query.strip() or not self._rows:
@@ -165,6 +210,46 @@ class PostgresChunkStore:
                         (str(uuid.uuid4()), user_id, document_id, filename, text, Jsonb(vector)),
                     )
         return AddedChunks(len(clean), replaced)
+
+    def list_documents(self, user_id: str) -> list[ListedDocument]:
+        with psycopg.connect(self._url) as conn:
+            rows = conn.execute(
+                """
+                SELECT document_id, filename, COUNT(*)
+                FROM orchestra_chunk
+                WHERE user_id = %s
+                GROUP BY document_id, filename
+                ORDER BY filename, document_id
+                """,
+                (user_id,),
+            ).fetchall()
+        return [ListedDocument(str(row[0]), str(row[1]), int(row[2])) for row in rows]
+
+    def delete(self, user_id: str, document_id: str) -> bool:
+        with psycopg.connect(self._url, autocommit=True) as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM orchestra_chunk
+                WHERE user_id = %s AND document_id = %s
+                """,
+                (user_id, document_id),
+            )
+            return cursor.rowcount > 0
+
+    def filename_of(self, user_id: str, document_id: str) -> str | None:
+        with psycopg.connect(self._url) as conn:
+            row = conn.execute(
+                """
+                SELECT filename
+                FROM orchestra_chunk
+                WHERE user_id = %s AND document_id = %s
+                LIMIT 1
+                """,
+                (user_id, document_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row[0])
 
     def search(self, user_id: str, query: str, limit: int = RETRIEVAL_LIMIT) -> list[Document]:
         if not query.strip():

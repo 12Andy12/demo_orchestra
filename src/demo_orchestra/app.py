@@ -12,8 +12,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -34,7 +34,7 @@ from demo_orchestra.documents import PdfTextError, chunk_text, pdf_text
 from demo_orchestra.embeddings import EmbedError, RemoteE5Embeddings
 from demo_orchestra.graph import ModelsFor, build_graph, read_thread, stream_turn
 from demo_orchestra.log_manager import logger
-from demo_orchestra.schemas import DocumentResponse, IndexMessage, ThreadView, TurnRequest
+from demo_orchestra.schemas import DocumentItem, DocumentListResponse, DocumentResponse, IndexMessage, ThreadView, TurnRequest
 from demo_orchestra.vectors import (
     ChunkStore,
     MemoryChunkStore,
@@ -175,6 +175,34 @@ def create_app(
         for old_id in saved.replaced:
             _pdf_path(settings, current, old_id).unlink(missing_ok=True)
         return DocumentResponse(document_id=document_id, filename=filename, chunks=saved.chunks)
+
+    @app.get("/v1/documents", response_model=DocumentListResponse)
+    async def documents(current: str = Depends(user_id)) -> DocumentListResponse:
+        """Список pdf этого пользователя. Фрагменты одного файла схлопнуты в одну строку."""
+        rows = app.state.store.list_documents(current)
+        return DocumentListResponse(
+            documents=[
+                DocumentItem(document_id=item.document_id, filename=item.filename, chunks=item.chunks)
+                for item in rows
+            ]
+        )
+
+    @app.get("/v1/documents/{document_id}/file")
+    async def download_document(document_id: str, current: str = Depends(user_id)) -> FileResponse:
+        """Отдаёт исходный pdf. Чужой id и отсутствующий файл — 404."""
+        filename = app.state.store.filename_of(current, document_id)
+        path = _pdf_path(settings, current, document_id)
+        if filename is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="файл не найден")
+        return FileResponse(path, media_type="application/pdf", filename=filename)
+
+    @app.delete("/v1/documents/{document_id}", status_code=204)
+    async def delete_document(document_id: str, current: str = Depends(user_id)) -> Response:
+        """Снимает файл с диска и его фрагменты. Чужой документ выглядит как отсутствующий."""
+        if not app.state.store.delete(current, document_id):
+            raise HTTPException(status_code=404, detail="файл не найден")
+        _pdf_path(settings, current, document_id).unlink(missing_ok=True)
+        return Response(status_code=204)
 
     return app
 

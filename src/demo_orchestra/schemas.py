@@ -12,6 +12,16 @@ class DocumentResponse(BaseModel):
     chunks: int
 
 
+class DocumentItem(BaseModel):
+    document_id: str
+    filename: str
+    chunks: int
+
+
+class DocumentListResponse(BaseModel):
+    documents: list[DocumentItem]
+
+
 class IndexMessage(BaseModel):
     """Тело очереди orchestra.index. Сайт шлёт pdf на /v1/documents, не сюда."""
 
