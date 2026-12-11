@@ -4,6 +4,37 @@
 #   docker compose up -d --build
 
 services:
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    restart: unless-stopped
+    # Не env_file: в .env лежит DATABASE_URL оркестратора, и прокси пытается её мигрировать.
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      VLLM_API_BASE: ${VLLM_API_BASE}
+      VLLM_API_KEY: ${VLLM_API_KEY}
+      PROXYAPI_KEY: ${PROXYAPI_KEY}
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    ports:
+      - "127.0.0.1:4000:4000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - orchestra
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 90s
+
   orchestra:
     build: .
     restart: unless-stopped
@@ -11,6 +42,7 @@ services:
     environment:
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
       DATA_DIR: /data/pdfs
+      LLM_BASE_URL: http://litellm:4000/v1
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -20,6 +52,9 @@ services:
     networks:
       - broker
       - orchestra
+    depends_on:
+      litellm:
+        condition: service_healthy
     healthcheck:
       test:
         [

@@ -19,7 +19,6 @@ from demo_orchestra.config import Settings
 from demo_orchestra.constants import INDEX_QUEUE
 from demo_orchestra.documents import chunk_text, pdf_text
 from demo_orchestra.embeddings import RemoteE5Embeddings
-from demo_orchestra.llm_backends import pick_backends
 from demo_orchestra.prompts import SYSTEM_PROMPT
 from demo_orchestra.schemas import IndexMessage
 from demo_orchestra.tools import echo, get_time
@@ -119,10 +118,18 @@ def test_echo_and_get_time() -> None:
     assert str(get_time.invoke({})).endswith("Z")
 
 
-def test_same_thread_sticks_to_the_same_backend() -> None:
-    urls = ["http://a/v1", "http://b/v1"]
-    assert pick_backends(urls, "thread-1") == pick_backends(urls, "thread-1")
-    assert pick_backends([], "thread-1") == []
+def test_model_allowlist_parses_labels_and_skips_duplicates() -> None:
+    settings = _settings(LLM_MODELS="qwen|Qwen, qwen|Other, gpt-4o-mini|GPT, ,local")
+    assert [(item.id, item.label) for item in settings.models()] == [
+        ("qwen", "Qwen"),
+        ("gpt-4o-mini", "GPT"),
+        ("local", "local"),
+    ]
+
+
+def test_default_model_must_be_listed() -> None:
+    with pytest.raises(ValueError):
+        _settings(LLM_MODEL="missing")
 
 
 def test_e5_prefixes_queries_and_passages(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -447,10 +454,96 @@ def test_placeholder_secret_is_rejected() -> None:
         _settings(SERVICE_TOKEN=SecretStr("change-me"))
 
 
-def _app(chat: ScriptedChat, store: MemoryChunkStore, connect_broker: bool = True) -> FastAPI:
+def test_models_for_reuses_one_client_per_name() -> None:
+    from demo_orchestra.app import _models_for
+
+    settings = _settings(LLM_BASE_URL="http://litellm:4000/v1/")
+    factory = _models_for(settings)
+    first = factory("qwen")
+    other = factory("gpt-4o-mini")
+    assert factory("qwen") is first
+    assert other is not first
+    assert first.model_name == "qwen"
+    assert other.model_name == "gpt-4o-mini"
+    assert str(first.openai_api_base).rstrip("/") == "http://litellm:4000/v1"
+
+
+def test_http_lists_models_and_rejects_an_unknown_one() -> None:
+    seen: list[str] = []
+    chat = ScriptedChat(replies=[AIMessage(content="ок")], seen=[])
+
+    def models_for(model_name: str) -> ScriptedChat:
+        seen.append(model_name)
+        return chat
+
+    app = create_app(
+        _settings(),
+        models_for=models_for,
+        store=MemoryChunkStore(HashEmbeddings()),
+        connect_broker=False,
+    )
+    headers = {"X-Service-Token": "service-secret", "X-User-Id": "user-1"}
+
+    async def run() -> tuple[int, dict[str, object], int, int, int]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://orchestra") as client:
+            listed = await client.get("/v1/models", headers=headers)
+            denied = await client.get("/v1/models")
+            unknown = await client.post("/v1/turns", headers=headers, json={"text": "привет", "model": "claude"})
+            default = await client.post("/v1/turns", headers=headers, json={"text": "привет", "model": "  "})
+        body = listed.json()
+        assert isinstance(body, dict)
+        return listed.status_code, body, denied.status_code, unknown.status_code, default.status_code
+
+    status, body, denied, unknown, default = asyncio.run(run())
+    assert denied == 422
+    assert status == 200
+    assert body["default"] == "qwen"
+    assert body["models"] == [
+        {"id": "qwen", "label": "Qwen"},
+        {"id": "openai/gpt-5-mini", "label": "ChatGPT"},
+        {"id": "deepseek/deepseek-v4.1-flash", "label": "DeepSeek"},
+        {"id": "google/gemini-4-hydrogen", "label": "Gemini"},
+    ]
+    assert unknown == 422
+    assert default == 200
+    assert seen == ["qwen"]
+
+
+def test_http_turn_uses_the_requested_model() -> None:
+    seen: list[str] = []
+    chat = ScriptedChat(replies=[AIMessage(content="ок")], seen=[])
+
+    def models_for(model_name: str) -> ScriptedChat:
+        seen.append(model_name)
+        return chat
+
+    app = create_app(
+        _settings(),
+        models_for=models_for,
+        store=MemoryChunkStore(HashEmbeddings()),
+        connect_broker=False,
+    )
+    headers = {"X-Service-Token": "service-secret", "X-User-Id": "user-1"}
+
+    async def run() -> int:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://orchestra") as client:
+            response = await client.post(
+                "/v1/turns",
+                headers=headers,
+                json={"text": "привет", "model": "openai/gpt-5-mini"},
+            )
+        return response.status_code
+
+    assert asyncio.run(run()) == 200
+    assert seen == ["openai/gpt-5-mini"]
+
+
+def _app(chat: BaseChatModel, store: MemoryChunkStore, connect_broker: bool = True) -> FastAPI:
     return create_app(
         _settings(),
-        models_for=lambda thread_id: [chat],
+        models_for=lambda model_name: chat,
         store=store,
         connect_broker=connect_broker,
     )
@@ -467,9 +560,15 @@ def _settings(**overrides: object) -> Settings:
     payload = {
         "RABBITMQ_URL": "amqp://guest:guest@localhost:5672/",
         "SERVICE_TOKEN": SecretStr("service-secret"),
-        "LLM_BACKENDS": "http://127.0.0.1:8010/v1",
+        "LLM_BASE_URL": "http://127.0.0.1:4000/v1",
         "LLM_API_KEY": SecretStr("llm-secret"),
         "LLM_MODEL": "qwen",
+        "LLM_MODELS": (
+            "qwen|Qwen,"
+            "openai/gpt-5-mini|ChatGPT,"
+            "deepseek/deepseek-v4.1-flash|DeepSeek,"
+            "google/gemini-4-hydrogen|Gemini"
+        ),
         "DATA_DIR": "data/test-pdfs",
     }
     payload.update(overrides)

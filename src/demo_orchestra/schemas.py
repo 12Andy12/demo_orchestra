@@ -4,6 +4,17 @@ from pydantic import BaseModel, Field
 class TurnRequest(BaseModel):
     thread_id: str | None = None
     text: str = Field(min_length=1, max_length=8000)
+    model: str | None = Field(default=None, max_length=128)
+
+
+class ModelItem(BaseModel):
+    id: str
+    label: str
+
+
+class ModelListResponse(BaseModel):
+    default: str
+    models: list[ModelItem]
 
 
 class DocumentResponse(BaseModel):

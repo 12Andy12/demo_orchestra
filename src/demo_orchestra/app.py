@@ -34,7 +34,16 @@ from demo_orchestra.documents import PdfTextError, chunk_text, pdf_text
 from demo_orchestra.embeddings import EmbedError, RemoteE5Embeddings
 from demo_orchestra.graph import ModelsFor, RunningTurns, build_graph, read_thread, stream_turn
 from demo_orchestra.log_manager import logger
-from demo_orchestra.schemas import DocumentItem, DocumentListResponse, DocumentResponse, IndexMessage, ThreadView, TurnRequest
+from demo_orchestra.schemas import (
+    DocumentItem,
+    DocumentListResponse,
+    DocumentResponse,
+    IndexMessage,
+    ModelItem,
+    ModelListResponse,
+    ThreadView,
+    TurnRequest,
+)
 from demo_orchestra.vectors import (
     ChunkStore,
     MemoryChunkStore,
@@ -126,11 +135,23 @@ def create_app(
             raise HTTPException(status_code=503, detail="брокер недоступен")
         return {"status": "ok"}
 
+    @app.get("/v1/models", response_model=ModelListResponse)
+    async def models(_current: str = Depends(user_id)) -> ModelListResponse:
+        """Список моделей из настроек. Прокси не опрашивается."""
+        return ModelListResponse(
+            default=settings.LLM_MODEL,
+            models=[ModelItem(id=item.id, label=item.label) for item in settings.models()],
+        )
+
     @app.post("/v1/turns")
     async def turn(body: TurnRequest, current: str = Depends(user_id)) -> StreamingResponse:
         graph = app.state.graph
         if graph is None:
             raise HTTPException(status_code=503, detail="оркестратор ещё стартует")
+        try:
+            model = settings.resolve_model(body.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="неизвестная модель") from exc
 
         async def frames() -> AsyncIterator[str]:
             async for event in stream_turn(
@@ -140,6 +161,7 @@ def create_app(
                 current,
                 body.thread_id,
                 body.text.strip(),
+                model,
             ):
                 yield _frame(event)
 
@@ -223,22 +245,24 @@ def create_app(
 
 
 def _models_for(settings: Settings) -> ModelsFor:
+    """Один клиент на имя модели. Все ходят в один адрес LiteLLM."""
     api_key = settings.LLM_API_KEY.get_secret_value()
+    base_url = settings.LLM_BASE_URL
+    clients: dict[str, ChatOpenAI] = {}
 
-    def models_for(thread_id: str) -> list[ChatOpenAI]:
-        from demo_orchestra.llm_backends import pick_backends
-
-        return [
-            ChatOpenAI(
-                model=settings.LLM_MODEL,
-                base_url=url,
+    def models_for(model_name: str) -> ChatOpenAI:
+        client = clients.get(model_name)
+        if client is None:
+            client = ChatOpenAI(
+                model=model_name,
+                base_url=base_url,
                 api_key=api_key,
                 temperature=0.6,
                 max_retries=0,
                 timeout=120,
             )
-            for url in pick_backends(settings.backend_urls(), thread_id)
-        ]
+            clients[model_name] = client
+        return client
 
     return models_for
 

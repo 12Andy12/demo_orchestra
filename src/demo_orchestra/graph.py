@@ -2,7 +2,7 @@
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any
 
 from langchain_core.language_models import BaseChatModel
@@ -28,7 +28,7 @@ from demo_orchestra.prompts import SYSTEM_PROMPT
 from demo_orchestra.tools import TOOLS
 from demo_orchestra.vectors import ChunkStore, ThreadDirectory
 
-ModelsFor = Callable[[str], Sequence[BaseChatModel]]
+ModelsFor = Callable[[str], BaseChatModel]
 
 
 class State(TypedDict):
@@ -69,25 +69,23 @@ def build_graph(models_for: ModelsFor, store: ChunkStore, checkpointer: BaseChec
     async def agent(state: State, config: RunnableConfig) -> dict[str, object]:
         writer = get_stream_writer()
         configurable = config.get("configurable") or {}
-        thread_id = str(configurable["thread_id"])
+        model_name = str(configurable.get("model") or "")
         prompt = [SystemMessage(content=_system(state.get("citations") or []))]
         prompt.extend(_tail(state["messages"]))
-        last_error: Exception | None = None
-        for model in models_for(thread_id):
-            try:
-                gathered: AIMessageChunk | None = None
-                async for chunk in model.bind_tools(TOOLS).astream(prompt, config):
-                    text = _chunk_text(chunk)
-                    if text:
-                        writer({"event": "delta", "text": text})
-                    gathered = chunk if gathered is None else gathered + chunk
-                if gathered is None:
-                    return {"messages": [AIMessage(content="")]}
-                return {"messages": [_message(gathered)]}
-            except Exception as exc:
-                last_error = exc
-                logger.warning("Нода модели не ответила: %s", exc)
-        raise RuntimeError("модель недоступна") from last_error
+        model = models_for(model_name)
+        try:
+            gathered: AIMessageChunk | None = None
+            async for chunk in model.bind_tools(TOOLS).astream(prompt, config):
+                text = _chunk_text(chunk)
+                if text:
+                    writer({"event": "delta", "text": text})
+                gathered = chunk if gathered is None else gathered + chunk
+            if gathered is None:
+                return {"messages": [AIMessage(content="")]}
+            return {"messages": [_message(gathered)]}
+        except Exception as exc:
+            logger.warning("Модель не ответила: %s", exc)
+            raise RuntimeError("модель недоступна") from exc
 
     async def run_tools(state: State) -> dict[str, object]:
         writer = get_stream_writer()
@@ -166,6 +164,7 @@ async def stream_turn(
     user_id: str,
     thread_id: str | None,
     text: str,
+    model: str = "",
 ) -> AsyncIterator[dict[str, object]]:
     """Один ход. События: status, citation, delta, tool, done, error."""
     try:
@@ -177,7 +176,7 @@ async def stream_turn(
 
     turn_id = turns.start(user_id)
     queue: asyncio.Queue[dict[str, object] | None] = asyncio.Queue()
-    config = {"configurable": {"thread_id": opened, "user_id": user_id}}
+    config = {"configurable": {"thread_id": opened, "user_id": user_id, "model": model}}
 
     async def run() -> None:
         try:
