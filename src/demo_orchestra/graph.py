@@ -1,5 +1,7 @@
 """Ход диалога как граф LangGraph: поиск фрагментов, ответ модели, вызов инструментов."""
 
+import asyncio
+import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Annotated, Any
 
@@ -125,34 +127,108 @@ def build_graph(models_for: ModelsFor, store: ChunkStore, checkpointer: BaseChec
     return graph.compile(checkpointer=checkpointer)
 
 
+class RunningTurns:
+    """Идущие ходы этого процесса. Чужой или уже снятый ход отменить нельзя."""
+
+    def __init__(self) -> None:
+        self._turns: dict[str, tuple[str, asyncio.Event]] = {}
+
+    def start(self, user_id: str) -> str:
+        turn_id = str(uuid.uuid4())
+        self._turns[turn_id] = (user_id, asyncio.Event())
+        return turn_id
+
+    def cancel(self, user_id: str, turn_id: str) -> bool:
+        item = self._turns.get(turn_id)
+        if item is None or item[0] != user_id:
+            return False
+        item[1].set()
+        return True
+
+    def cancelled(self, turn_id: str) -> bool:
+        item = self._turns.get(turn_id)
+        return item is not None and item[1].is_set()
+
+    async def wait(self, turn_id: str) -> None:
+        item = self._turns.get(turn_id)
+        if item is None:
+            return
+        await item[1].wait()
+
+    def finish(self, turn_id: str) -> None:
+        self._turns.pop(turn_id, None)
+
+
 async def stream_turn(
     graph: Any,
     threads: ThreadDirectory,
+    turns: RunningTurns,
     user_id: str,
     thread_id: str | None,
     text: str,
 ) -> AsyncIterator[dict[str, object]]:
-    """Один ход. События: citation, delta, tool, done, error."""
+    """Один ход. События: status, citation, delta, tool, done, error."""
     try:
-        thread_id = threads.open(user_id, thread_id)
+        opened = threads.open(user_id, thread_id)
     except KeyError:
+        yield {"event": "status", "status": "error"}
         yield {"event": "error", "detail": "диалог не найден"}
         return
-    config = {"configurable": {"thread_id": thread_id, "user_id": user_id}}
+
+    turn_id = turns.start(user_id)
+    queue: asyncio.Queue[dict[str, object] | None] = asyncio.Queue()
+    config = {"configurable": {"thread_id": opened, "user_id": user_id}}
+
+    async def run() -> None:
+        try:
+            async for item in graph.astream(
+                {"messages": [HumanMessage(content=text)], "citations": []},
+                config,
+                stream_mode="custom",
+            ):
+                if isinstance(item, dict):
+                    await queue.put(item)
+            queue.put_nowait({"event": "status", "status": "done"})
+            queue.put_nowait({"event": "done", "thread_id": opened})
+        except asyncio.CancelledError:
+            queue.put_nowait({"event": "status", "status": "cancelled"})
+            raise
+        except Exception as exc:
+            if turns.cancelled(turn_id):
+                queue.put_nowait({"event": "status", "status": "cancelled"})
+                return
+            logger.exception("Ход диалога не выполнен")
+            detail = "модель недоступна" if _model_down(exc) else "ход не выполнен"
+            queue.put_nowait({"event": "status", "status": "error"})
+            queue.put_nowait({"event": "error", "detail": detail})
+        finally:
+            queue.put_nowait(None)
+
+    task = asyncio.create_task(run())
+    task.add_done_callback(lambda _done: turns.finish(turn_id))
+
+    async def watch() -> None:
+        """Ждёт POST /cancel и обрывает ход, не дожидаясь следующего токена модели."""
+        await turns.wait(turn_id)  # Ждет Event на отмену
+        if not task.done():
+            task.cancel()  # Если ход не завершен, отменяет task
+
+    watcher = asyncio.create_task(watch())
     try:
-        async for item in graph.astream(
-            {"messages": [HumanMessage(content=text)], "citations": []},
-            config,
-            stream_mode="custom",
-        ):
-            if isinstance(item, dict):
-                yield item
-    except Exception as exc:
-        logger.exception("Ход диалога не выполнен")
-        detail = "модель недоступна" if _model_down(exc) else "ход не выполнен"
-        yield {"event": "error", "detail": detail}
-        return
-    yield {"event": "done", "thread_id": thread_id}
+        yield {"event": "status", "status": "running", "turn_id": turn_id}
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            yield item
+    finally:
+        watcher.cancel()
+        if not task.done():
+            task.cancel()
+        try:
+            await asyncio.wait({task, watcher}, timeout=30)
+        finally:
+            turns.finish(turn_id)
 
 
 async def read_thread(graph: Any, threads: ThreadDirectory, user_id: str, thread_id: str) -> list[dict[str, str]]:

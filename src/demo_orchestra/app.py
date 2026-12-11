@@ -32,7 +32,7 @@ from demo_orchestra.constants import (
 )
 from demo_orchestra.documents import PdfTextError, chunk_text, pdf_text
 from demo_orchestra.embeddings import EmbedError, RemoteE5Embeddings
-from demo_orchestra.graph import ModelsFor, build_graph, read_thread, stream_turn
+from demo_orchestra.graph import ModelsFor, RunningTurns, build_graph, read_thread, stream_turn
 from demo_orchestra.log_manager import logger
 from demo_orchestra.schemas import DocumentItem, DocumentListResponse, DocumentResponse, IndexMessage, ThreadView, TurnRequest
 from demo_orchestra.vectors import (
@@ -95,6 +95,7 @@ def create_app(
     )
     app.state.threads = threads if threads is not None else MemoryThreads()
     app.state.graph = None
+    app.state.turns = RunningTurns()
     app.state.rabbit_ok = False
     app.state.broker = broker
     if injected:
@@ -132,10 +133,24 @@ def create_app(
             raise HTTPException(status_code=503, detail="оркестратор ещё стартует")
 
         async def frames() -> AsyncIterator[str]:
-            async for event in stream_turn(graph, app.state.threads, current, body.thread_id, body.text.strip()):
+            async for event in stream_turn(
+                graph,
+                app.state.threads,
+                app.state.turns,
+                current,
+                body.thread_id,
+                body.text.strip(),
+            ):
                 yield _frame(event)
 
         return StreamingResponse(frames(), media_type="text/event-stream")
+
+    @app.post("/v1/turns/{turn_id}/cancel", status_code=204)
+    async def cancel_turn(turn_id: str, current: str = Depends(user_id)) -> Response:
+        """Останавливает ещё идущий ход этого пользователя. Чужой и уже снятый — 404."""
+        if not app.state.turns.cancel(current, turn_id):
+            raise HTTPException(status_code=404, detail="ход не найден")
+        return Response(status_code=204)
 
     @app.get("/v1/threads/{thread_id}", response_model=ThreadView)
     async def thread(thread_id: str, current: str = Depends(user_id)) -> ThreadView:
@@ -286,7 +301,7 @@ def _new_id() -> str:
 
 
 def _frame(event: dict[str, object]) -> str:
-    """Один кадр SSE: citation, delta, tool, done или error."""
+    """Один кадр SSE: status, citation, delta, tool, done или error."""
     name = str(event.get("event") or "error")
     payload = {key: value for key, value in event.items() if key != "event"}
     body = json.dumps(payload, ensure_ascii=False)

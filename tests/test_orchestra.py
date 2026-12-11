@@ -7,12 +7,14 @@ import pytest
 from fastapi import FastAPI
 from faststream.rabbit import TestRabbitBroker
 from langchain_core.embeddings import Embeddings
+from pydantic import ConfigDict
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from pydantic import SecretStr
 
 from demo_orchestra.app import create_app
+from demo_orchestra.graph import RunningTurns
 from demo_orchestra.config import Settings
 from demo_orchestra.constants import INDEX_QUEUE
 from demo_orchestra.documents import chunk_text, pdf_text
@@ -69,6 +71,36 @@ class ScriptedChat(BaseChatModel):
             if not part:
                 continue
             yield ChatGenerationChunk(message=AIMessageChunk(content=part))
+
+
+class WaitingChat(BaseChatModel):
+    """Молчит, пока задачу хода не отменят."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    seen: list[list[Any]]
+    started: asyncio.Event
+    cancelled: asyncio.Event
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "WaitingChat":
+        return self
+
+    @property
+    def _llm_type(self) -> str:
+        return "waiting"
+
+    def _generate(self, messages: list[Any], stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
+        raise RuntimeError("только поток")
+
+    async def _astream(self, messages: list[Any], stop: Any = None, run_manager: Any = None, **kwargs: Any):
+        self.seen.append(messages)
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        yield ChatGenerationChunk(message=AIMessageChunk(content=""))
 
 
 def test_chunk_text_splits_a_long_document() -> None:
@@ -139,6 +171,10 @@ def test_turn_puts_the_system_prompt_first_and_runs_echo() -> None:
     assert tool["name"] == "echo"
     assert tool["arguments"] == {"text": "да"}
     assert "".join(str(event["text"]) for event in events if event["event"] == "delta") == "готово"
+    assert events[0]["event"] == "status"
+    assert events[0]["status"] == "running"
+    assert events[0]["turn_id"]
+    assert events[-2] == {"event": "status", "status": "done"}
     assert events[-1]["event"] == "done"
     assert isinstance(chat.seen[0][0], type(chat.seen[0][0]))
     assert str(chat.seen[0][0].content).startswith(SYSTEM_PROMPT.strip())
@@ -153,7 +189,34 @@ def test_unknown_thread_is_an_error_event() -> None:
         return [event async for event in _events(app, "user-1", "missing", "привет")]
 
     events = asyncio.run(run())
-    assert events[0] == {"event": "error", "detail": "диалог не найден"}
+    assert events == [
+        {"event": "status", "status": "error"},
+        {"event": "error", "detail": "диалог не найден"},
+    ]
+
+
+def test_model_failure_is_an_error_status() -> None:
+    app = _app(ScriptedChat(replies=[], seen=[]), MemoryChunkStore(HashEmbeddings()))
+
+    async def run():
+        return [event async for event in _events(app, "user-1", None, "привет")]
+
+    events = asyncio.run(run())
+    assert events[0]["event"] == "status"
+    assert events[0]["status"] == "running"
+    assert [event["event"] for event in events] == ["status", "status", "error"]
+    assert events[1] == {"event": "status", "status": "error"}
+    assert events[2] == {"event": "error", "detail": "модель недоступна"}
+
+
+def test_cancel_is_idempotent_until_the_turn_finishes() -> None:
+    turns = RunningTurns()
+    turn_id = turns.start("user-1")
+    assert turns.cancel("user-1", turn_id)
+    assert turns.cancel("user-1", turn_id)
+    assert not turns.cancel("user-2", turn_id)
+    turns.finish(turn_id)
+    assert not turns.cancel("user-1", turn_id)
 
 
 def test_index_queue_makes_the_document_searchable() -> None:
@@ -193,7 +256,10 @@ def test_http_turn_requires_the_service_token_and_streams_events() -> None:
     denied, body, status = asyncio.run(run())
     assert denied == 422
     assert status == 200
+    assert "event: status" in body
+    assert '"status": "running"' in body
     assert "event: delta" in body
+    assert '"status": "done"' in body
     assert "event: done" in body
     assert SYSTEM_PROMPT.strip() in str(chat.seen[0][0].content)
 
@@ -326,6 +392,56 @@ def test_http_downloads_only_the_owners_pdf() -> None:
     assert "filename" in disposition
 
 
+def test_cancel_stops_a_running_turn() -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    chat = WaitingChat(seen=[], started=started, cancelled=cancelled)
+    app = _app(chat, MemoryChunkStore(HashEmbeddings()), connect_broker=False)
+    owner = {"X-Service-Token": "service-secret", "X-User-Id": "user-1"}
+    other = {"X-Service-Token": "service-secret", "X-User-Id": "user-2"}
+
+    async def run() -> str:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://orchestra") as client:
+            missing = await client.post("/v1/turns/missing/cancel", headers=owner)
+            assert missing.status_code == 404
+            turn = asyncio.create_task(client.post("/v1/turns", headers=owner, json={"text": "привет"}))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            turn_id = next(iter(app.state.turns._turns))
+            denied = await client.post(f"/v1/turns/{turn_id}/cancel", headers=other)
+            assert denied.status_code == 404
+            stopped = await client.post(f"/v1/turns/{turn_id}/cancel", headers=owner)
+            assert stopped.status_code == 204
+            response = await asyncio.wait_for(turn, timeout=2)
+        return response.text
+
+    body = asyncio.run(run())
+    assert "event: status" in body
+    assert '"status": "running"' in body
+    assert '"status": "cancelled"' in body
+    assert "event: done" not in body
+    assert cancelled.is_set()
+
+
+def test_closing_the_stream_stops_the_model() -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    chat = WaitingChat(seen=[], started=started, cancelled=cancelled)
+    app = _app(chat, MemoryChunkStore(HashEmbeddings()), connect_broker=False)
+
+    async def run() -> None:
+        from demo_orchestra.graph import stream_turn
+
+        stream = stream_turn(app.state.graph, app.state.threads, app.state.turns, "user-1", None, "привет")
+        first = await anext(stream)
+        assert first["status"] == "running"
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await stream.aclose()
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+
+    asyncio.run(run())
+
+
 def test_placeholder_secret_is_rejected() -> None:
     with pytest.raises(ValueError):
         _settings(SERVICE_TOKEN=SecretStr("change-me"))
@@ -343,7 +459,7 @@ def _app(chat: ScriptedChat, store: MemoryChunkStore, connect_broker: bool = Tru
 async def _events(app: FastAPI, user_id: str, thread_id: str | None, text: str):
     from demo_orchestra.graph import stream_turn
 
-    async for event in stream_turn(app.state.graph, app.state.threads, user_id, thread_id, text):
+    async for event in stream_turn(app.state.graph, app.state.threads, app.state.turns, user_id, thread_id, text):
         yield event
 
 
